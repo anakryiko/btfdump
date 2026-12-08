@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::sync::LazyLock;
 
 use regex::RegexSet;
@@ -75,36 +76,57 @@ impl<'a> CDumper<'a> {
 
     /// Emits the decl tags attached to `id`, either those applying to the
     /// type as a whole (`comp_idx` of -1) or to one of its members.
-    fn emit_decl_tags(&self, id: u32, comp_idx: i32) {
+    fn emit_decl_tags<W>(&self, id: u32, comp_idx: i32, out: &mut W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         let Some(tags) = self.decl_tags.get(&id) else {
-            return;
+            return Ok(());
         };
         for t in tags.iter().filter(|t| t.comp_idx == comp_idx) {
             if t.is_attr {
-                print!(" __attribute__(({}))", t.name);
+                write!(out, " __attribute__(({}))", t.name)?;
             } else {
-                print!(
+                write!(
+                    out,
                     " __attribute__((btf_decl_tag(\"{}\")))",
                     c_str_escape(t.name)
-                );
+                )?;
             }
         }
+
+        Ok(())
     }
 
-    pub fn dump_types(
-        &mut self,
-        filter: Box<dyn Fn(u32, &'a BtfType<'a>) -> bool>,
-    ) -> BtfResult<()> {
+    pub fn write_types<F, W>(&mut self, out: &mut W, mut filter: F) -> BtfResult<()>
+    where
+        W: io::Write,
+        F: FnMut(u32, &'a BtfType<'a>) -> bool,
+    {
         for id in 1..self.btf.type_cnt() {
             let bt = self.btf.type_by_id(id);
             if filter(id, bt) {
-                self.dump_type(id)?;
+                self.write_type(id, out)?;
             }
         }
         Ok(())
     }
 
+    pub fn dump_types<F>(&mut self, filter: F) -> BtfResult<()>
+    where
+        F: FnMut(u32, &'a BtfType<'a>) -> bool,
+    {
+        self.write_types(&mut io::stdout(), filter)
+    }
+
     pub fn dump_type(&mut self, id: u32) -> BtfResult<()> {
+        self.write_type(id, &mut io::stdout())
+    }
+
+    pub fn write_type<W>(&mut self, id: u32, out: &mut W) -> BtfResult<()>
+    where
+        W: io::Write,
+    {
         let mut order = Vec::new();
         if self.cfg.verbose {
             println!("===================================================");
@@ -118,7 +140,7 @@ impl<'a> CDumper<'a> {
         }
         // emit struct/union and fwds required by them in correct order
         for id in order {
-            self.emit_type(id, 0)?;
+            self.emit_type(id, 0, out)?;
         }
         Ok(())
     }
@@ -242,7 +264,10 @@ impl<'a> CDumper<'a> {
         Ok(false)
     }
 
-    fn emit_type(&mut self, id: u32, cont_id: u32) -> BtfResult<()> {
+    fn emit_type<W>(&mut self, id: u32, cont_id: u32, out: &mut W) -> BtfResult<()>
+    where
+        W: io::Write,
+    {
         let top_level_def = cont_id == 0;
         if self.cfg.verbose {
             println!(
@@ -274,8 +299,8 @@ impl<'a> CDumper<'a> {
                                 self.btf.type_by_id(id)
                             ));
                         }
-                        if self.emit_composite_fwd(id, t) {
-                            println!(";\n");
+                        if self.emit_composite_fwd(id, t, out)? {
+                            writeln!(out, ";\n")?;
                         }
                         self.set_fwd_emitted(id, true);
                         return Ok(());
@@ -283,8 +308,8 @@ impl<'a> CDumper<'a> {
                     BtfType::Typedef(t) => {
                         // for typedef fwd_emitted means typedef definition was emitted, but it can
                         // be used only for "weak" references through pointer only
-                        if self.emit_typedef_def(id, t, 0) {
-                            println!(";\n");
+                        if self.emit_typedef_def(id, t, 0, out)? {
+                            writeln!(out, ";\n")?;
                         }
                         self.set_fwd_emitted(id, true);
                         return Ok(());
@@ -310,16 +335,16 @@ impl<'a> CDumper<'a> {
             | BtfType::DeclTag(_)
             | BtfType::Unknown(_) => {}
             BtfType::Void | BtfType::Int(_) | BtfType::Float(_) => {}
-            BtfType::Volatile(t) => self.emit_type(t.type_id, cont_id)?,
-            BtfType::Const(t) => self.emit_type(t.type_id, cont_id)?,
-            BtfType::Restrict(t) => self.emit_type(t.type_id, cont_id)?,
-            BtfType::TypeTag(t) => self.emit_type(t.type_id, cont_id)?,
-            BtfType::Ptr(t) => self.emit_type(t.type_id, cont_id)?,
-            BtfType::Array(t) => self.emit_type(t.val_type_id, cont_id)?,
+            BtfType::Volatile(t) => self.emit_type(t.type_id, cont_id, out)?,
+            BtfType::Const(t) => self.emit_type(t.type_id, cont_id, out)?,
+            BtfType::Restrict(t) => self.emit_type(t.type_id, cont_id, out)?,
+            BtfType::TypeTag(t) => self.emit_type(t.type_id, cont_id, out)?,
+            BtfType::Ptr(t) => self.emit_type(t.type_id, cont_id, out)?,
+            BtfType::Array(t) => self.emit_type(t.val_type_id, cont_id, out)?,
             BtfType::FuncProto(t) => {
-                self.emit_type(t.res_type_id, cont_id)?;
+                self.emit_type(t.res_type_id, cont_id, out)?;
                 for p in &t.params {
-                    self.emit_type(p.type_id, cont_id)?;
+                    self.emit_type(p.type_id, cont_id, out)?;
                 }
             }
             BtfType::Struct(t) | BtfType::Union(t) => {
@@ -328,17 +353,21 @@ impl<'a> CDumper<'a> {
                     // top-level struct definition or embedded anonymous struct, ensure all field
                     // types have their fwds declared
                     for m in &t.members {
-                        self.emit_type(m.type_id, if t.name.is_empty() { cont_id } else { id })?;
+                        self.emit_type(
+                            m.type_id,
+                            if t.name.is_empty() { cont_id } else { id },
+                            out,
+                        )?;
                     }
                 } else if !self.get_fwd_emitted(id) && id != cont_id {
-                    if self.emit_composite_fwd(id, t) {
-                        println!(";\n");
+                    if self.emit_composite_fwd(id, t, out)? {
+                        writeln!(out, ";\n")?;
                     }
                     self.set_fwd_emitted(id, true);
                 }
                 if top_level_def {
-                    self.emit_composite_def(id, t, 0);
-                    println!(";\n");
+                    self.emit_composite_def(id, t, 0, out)?;
+                    writeln!(out, ";\n")?;
                     self.set_emit_state(id, EmitState::Emitted);
                 } else {
                     self.set_emit_state(id, EmitState::NotEmitted);
@@ -346,30 +375,30 @@ impl<'a> CDumper<'a> {
             }
             BtfType::Enum(t) => {
                 if top_level_def {
-                    self.emit_enum_def(id, t, 0);
-                    println!(";\n");
+                    self.emit_enum_def(id, t, 0, out)?;
+                    writeln!(out, ";\n")?;
                 }
                 self.set_emit_state(id, EmitState::Emitted);
             }
             BtfType::Enum64(t) => {
                 if top_level_def {
-                    self.emit_enum64_def(id, t, 0);
-                    println!(";\n");
+                    self.emit_enum64_def(id, t, 0, out)?;
+                    writeln!(out, ";\n")?;
                 }
                 self.set_emit_state(id, EmitState::Emitted);
             }
             BtfType::Fwd(t) => {
-                self.emit_fwd_def(id, t);
-                println!(";\n");
+                self.emit_fwd_def(id, t, out)?;
+                writeln!(out, ";\n")?;
                 self.set_emit_state(id, EmitState::Emitted);
             }
             BtfType::Typedef(t) => {
                 self.set_emit_state(id, EmitState::Emitting);
-                self.emit_type(t.type_id, id)?;
+                self.emit_type(t.type_id, id, out)?;
                 if !self.get_fwd_emitted(id) {
                     // emit typedef right now, if someone depends on it "weakly" (though pointer)
-                    if self.emit_typedef_def(id, t, 0) {
-                        println!(";\n");
+                    if self.emit_typedef_def(id, t, 0, out)? {
+                        writeln!(out, ";\n")?;
                     }
                     self.set_fwd_emitted(id, true);
                 }
@@ -403,9 +432,17 @@ impl<'a> CDumper<'a> {
         self.state[id as usize].emit_state = state;
     }
 
-    fn emit_composite_fwd(&mut self, id: u32, t: &'a BtfComposite) -> bool {
+    fn emit_composite_fwd<W>(
+        &mut self,
+        id: u32,
+        t: &'a BtfComposite,
+        out: &mut W,
+    ) -> io::Result<bool>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return false;
+            return Ok(false);
         }
         let keyword = if !t.is_struct && self.cfg.union_as_struct {
             "struct /*union*/"
@@ -414,17 +451,27 @@ impl<'a> CDumper<'a> {
         } else {
             "union"
         };
-        print!(
+        writeln!(
+            out,
             "{} {}",
             keyword,
             self.resolve_type_name(NamedKind::Type, id, t.name)
-        );
-        true
+        )?;
+        Ok(true)
     }
 
-    fn emit_composite_def(&mut self, id: u32, t: &'a BtfComposite, lvl: usize) {
+    fn emit_composite_def<W>(
+        &mut self,
+        id: u32,
+        t: &'a BtfComposite,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return;
+            return Ok(());
         }
         let keyword = if !t.is_struct && self.cfg.union_as_struct {
             "struct /*union*/"
@@ -435,31 +482,32 @@ impl<'a> CDumper<'a> {
         };
         let packed = self.is_struct_packed(id, t);
         let name = self.resolve_type_name(NamedKind::Type, id, t.name);
-        print!("{}{}{} {{", keyword, sep(&name), name);
+        write!(out, "{}{}{} {{", keyword, sep(&name), name)?;
         let mut offset = 0;
         for (i, m) in t.members.iter().enumerate() {
-            self.emit_bit_padding(offset, m, packed, lvl + 1);
+            self.emit_bit_padding(offset, m, packed, lvl + 1, out)?;
 
-            print!("\n{}", pfx(lvl + 1));
-            self.emit_type_decl(m.type_id, m.name, lvl + 1);
+            write!(out, "\n{}", pfx(lvl + 1))?;
+            self.emit_type_decl(m.type_id, m.name, lvl + 1, out)?;
 
             if m.bit_size == 0 {
                 offset = m.bit_offset + self.btf.get_size_of(m.type_id) * 8;
             } else {
-                print!(": {}", m.bit_size);
+                write!(out, ": {}", m.bit_size)?;
                 offset = m.bit_offset + m.bit_size as u32;
             }
-            self.emit_decl_tags(id, i as i32);
-            print!(";");
+            self.emit_decl_tags(id, i as i32, out)?;
+            write!(out, ";")?;
         }
         if !t.members.is_empty() {
-            println!();
+            writeln!(out)?;
         }
-        print!("{}}}", pfx(lvl));
+        write!(out, "{}}}", pfx(lvl))?;
         if packed {
-            print!(" __attribute__((packed))");
+            write!(out, " __attribute__((packed))")?;
         }
-        self.emit_decl_tags(id, -1);
+        self.emit_decl_tags(id, -1, out)?;
+        Ok(())
     }
 
     fn is_struct_packed(&self, id: u32, t: &BtfComposite) -> bool {
@@ -481,9 +529,19 @@ impl<'a> CDumper<'a> {
         false
     }
 
-    fn emit_bit_padding(&self, offset: u32, m: &BtfMember, packed: bool, lvl: usize) {
+    fn emit_bit_padding<W>(
+        &self,
+        offset: u32,
+        m: &BtfMember,
+        packed: bool,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if offset >= m.bit_offset {
-            return;
+            return Ok(());
         }
         let mut bit_diff = m.bit_offset - offset;
         let align = if packed {
@@ -493,7 +551,7 @@ impl<'a> CDumper<'a> {
         };
         if m.bit_size == 0 && bit_diff < align * 8 {
             // natural padding will take care of a gap
-            return;
+            return Ok(());
         }
         let ptr_sz_bits = self.btf.ptr_sz() * 8;
         while bit_diff > 0 {
@@ -507,8 +565,9 @@ impl<'a> CDumper<'a> {
                 ("char", CDumper::chip_away_bits(bit_diff, 8))
             };
             bit_diff -= pad_bits;
-            print!("\n{}{}: {};", pfx(lvl), pad_type, pad_bits);
+            write!(out, "\n{}{}: {};", pfx(lvl), pad_type, pad_bits)?;
         }
+        Ok(())
     }
 
     fn chip_away_bits(total: u32, at_most: u32) -> u32 {
@@ -519,39 +578,60 @@ impl<'a> CDumper<'a> {
         }
     }
 
-    fn emit_enum_def(&mut self, id: u32, t: &'a BtfEnum, lvl: usize) {
+    fn emit_enum_def<W>(
+        &mut self,
+        id: u32,
+        t: &'a BtfEnum,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return;
+            return Ok(());
         }
         let name = self.resolve_type_name(NamedKind::Type, id, t.name);
         if t.values.is_empty() {
             // enum fwd
-            print!("enum{}{}", sep(&name), name);
+            write!(out, "enum{}{}", sep(&name), name)?;
         } else {
-            print!("enum{}{} {{", sep(&name), name);
+            write!(out, "enum{}{} {{", sep(&name), name)?;
             for v in &t.values {
                 let val_uniq_name = self.resolve_name(NamedKind::Ident, v.name);
-                print!(
+                write!(
+                    out,
                     "\n{}{} = {},",
                     pfx(lvl + 1),
                     val_uniq_name,
                     v.value_str(t.signed)
-                );
+                )?;
             }
-            print!("\n{}}}", pfx(lvl));
+            write!(out, "\n{}}}", pfx(lvl))?;
         }
+
+        Ok(())
     }
 
-    fn emit_enum64_def(&mut self, id: u32, t: &'a BtfEnum64, lvl: usize) {
+    fn emit_enum64_def<W>(
+        &mut self,
+        id: u32,
+        t: &'a BtfEnum64,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return;
+            return Ok(());
         }
         let name = self.resolve_type_name(NamedKind::Type, id, t.name);
         if t.values.is_empty() {
             // enum fwd
-            print!("enum{}{}", sep(&name), name);
+            write!(out, "enum{}{}", sep(&name), name)?;
         } else {
-            print!("enum{}{} {{", sep(&name), name);
+            write!(out, "enum{}{} {{", sep(&name), name)?;
             for v in &t.values {
                 let val_uniq_name = self.resolve_name(NamedKind::Ident, v.name);
                 if t.signed && v.value == i64::MIN {
@@ -559,55 +639,84 @@ impl<'a> CDumper<'a> {
                     // i64::MIN negates a literal too large for long long, so
                     // it becomes unsigned and the enumerator comes out
                     // positive. Spell it the way <stdint.h> spells INT64_MIN.
-                    print!(
+                    write!(
+                        out,
                         "\n{}{} = ({}LL - 1),",
                         pfx(lvl + 1),
                         val_uniq_name,
                         i64::MIN + 1
-                    );
+                    )?;
                 } else {
-                    print!(
+                    write!(
+                        out,
                         "\n{}{} = {}{},",
                         pfx(lvl + 1),
                         val_uniq_name,
                         v.value_str(t.signed),
                         if t.signed { "LL" } else { "ULL" }
-                    );
+                    )?;
                 }
             }
-            print!("\n{}}}", pfx(lvl));
+            write!(out, "\n{}}}", pfx(lvl))?;
         }
+
+        Ok(())
     }
 
-    fn emit_fwd_def(&mut self, id: u32, t: &'a BtfFwd) {
+    fn emit_fwd_def<W>(&mut self, id: u32, t: &'a BtfFwd, out: &mut W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return;
+            return Ok(());
         }
         let name = self.resolve_type_name(NamedKind::Type, id, t.name);
         match t.kind {
-            BtfFwdKind::Struct => print!("struct {name}"),
+            BtfFwdKind::Struct => {
+                write!(out, "struct {name}")?;
+            }
             BtfFwdKind::Union => {
                 if self.cfg.union_as_struct {
-                    print!("struct /*union*/ {name}")
+                    write!(out, "struct /*union*/ {name}")?;
                 } else {
-                    print!("union {name}")
+                    write!(out, "union {name}")?;
                 }
             }
         }
+
+        Ok(())
     }
 
-    fn emit_typedef_def(&mut self, id: u32, t: &'a BtfTypedef, lvl: usize) -> bool {
+    fn emit_typedef_def<W>(
+        &mut self,
+        id: u32,
+        t: &'a BtfTypedef,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<bool>
+    where
+        W: io::Write,
+    {
         if NAMES_BLACKLIST.is_match(t.name) {
-            return false;
+            return Ok(false);
         }
         let name = self.resolve_type_name(NamedKind::Ident, id, t.name);
-        print!("typedef ");
-        self.emit_type_decl(t.type_id, &name, lvl);
-        self.emit_decl_tags(id, -1);
-        true
+        write!(out, "typedef ")?;
+        self.emit_type_decl(t.type_id, &name, lvl, out)?;
+        self.emit_decl_tags(id, -1, out)?;
+        Ok(true)
     }
 
-    fn emit_type_decl(&mut self, mut id: u32, fname: &str, lvl: usize) {
+    fn emit_type_decl<W>(
+        &mut self,
+        mut id: u32,
+        fname: &str,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         // This algorithm emits correct C syntax for any type definition.
         //
         // For most types it's trivial, but there are few quirky type declaration  cases worth
@@ -633,20 +742,29 @@ impl<'a> CDumper<'a> {
                 BtfType::TypeTag(t) => id = t.type_id,
                 BtfType::Var(_) | BtfType::Datasec(_) | BtfType::Func(_) => {
                     chain.pop();
-                    print!("!@#! UNEXPECT TYPE DECL CHAIN ");
+                    write!(out, "!@#! UNEXPECT TYPE DECL CHAIN ")?;
                     for parent_id in chain.iter().rev() {
-                        print!("[{parent_id}] --> ");
+                        write!(out, "[{parent_id}] --> ")?;
                     }
-                    print!("[{}] {}", id, self.btf.type_by_id(id));
-                    return;
+                    write!(out, "[{}] {}", id, self.btf.type_by_id(id))?;
+                    return Ok(());
                 }
                 _ => break,
             }
         }
-        self.emit_type_chain(chain, fname, lvl);
+        self.emit_type_chain(chain, fname, lvl, out)
     }
 
-    fn emit_type_chain(&mut self, mut chain: Vec<u32>, fname: &str, lvl: usize) {
+    fn emit_type_chain<W>(
+        &mut self,
+        mut chain: Vec<u32>,
+        fname: &str,
+        lvl: usize,
+        out: &mut W,
+    ) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         // default to true, in case we have single ptr in a chain. E.g., in ptr -> func_proto case.
         // func_proto will start a new emit_type_chain with just ptr, which should be emitted as
         // (*) or (*<fname>), so we don't want to preprend space for that last ptr.
@@ -654,63 +772,63 @@ impl<'a> CDumper<'a> {
         while let Some(id) = chain.pop() {
             match self.btf.type_by_id(id) {
                 BtfType::Void => {
-                    self.emit_mods(&mut chain);
-                    print!("void");
+                    self.emit_mods(&mut chain, out)?;
+                    write!(out, "void")?;
                 }
                 BtfType::Int(t) => {
-                    self.emit_mods(&mut chain);
-                    print!("{}", t.name);
+                    self.emit_mods(&mut chain, out)?;
+                    write!(out, "{}", t.name)?;
                 }
                 BtfType::Struct(t) | BtfType::Union(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     if t.name.is_empty() {
-                        self.emit_composite_def(id, t, lvl); // inline anonymous struct
+                        self.emit_composite_def(id, t, lvl, out)?; // inline anonymous struct
                     } else {
-                        self.emit_composite_fwd(id, t);
+                        self.emit_composite_fwd(id, t, out)?;
                     }
                 }
                 BtfType::Enum(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     if t.name.is_empty() {
-                        self.emit_enum_def(id, t, lvl); // inline anonymous enum
+                        self.emit_enum_def(id, t, lvl, out)?; // inline anonymous enum
                     } else {
                         let uniq_name = self.resolve_type_name(NamedKind::Type, id, t.name);
-                        print!("enum {}", uniq_name);
+                        write!(out, "enum {}", uniq_name)?;
                     }
                 }
                 BtfType::Enum64(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     if t.name.is_empty() {
-                        self.emit_enum64_def(id, t, lvl); // inline anonymous enum
+                        self.emit_enum64_def(id, t, lvl, out)?; // inline anonymous enum
                     } else {
                         let uniq_name = self.resolve_type_name(NamedKind::Type, id, t.name);
-                        print!("enum {}", uniq_name);
+                        write!(out, "enum {}", uniq_name)?;
                     }
                 }
                 BtfType::Fwd(t) => {
-                    self.emit_mods(&mut chain);
-                    self.emit_fwd_def(id, t);
+                    self.emit_mods(&mut chain, out)?;
+                    self.emit_fwd_def(id, t, out)?;
                 }
                 BtfType::Typedef(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     let uniq_name = self.resolve_type_name(NamedKind::Ident, id, t.name);
-                    print!("{}", uniq_name);
+                    write!(out, "{}", uniq_name)?;
                 }
                 BtfType::Ptr(_) => {
                     if last_was_ptr {
-                        print!("*")
+                        write!(out, "*")?;
                     } else {
-                        print!(" *")
+                        write!(out, " *")?;
                     }
                 }
                 BtfType::Volatile(_) => {
-                    print!(" volatile");
+                    write!(out, " volatile")?;
                 }
                 BtfType::Const(_) => {
-                    print!(" const");
+                    write!(out, " const")?;
                 }
                 BtfType::Restrict(_) => {
-                    print!(" restrict");
+                    write!(out, " restrict")?;
                 }
                 BtfType::Array(t) => {
                     // GCC has a bug (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=8354) which
@@ -730,68 +848,69 @@ impl<'a> CDumper<'a> {
                     if let Some(&next_id) = chain.last() {
                         let t = self.btf.type_by_id(next_id);
                         if !fname.is_empty() && !last_was_ptr {
-                            print!(" ");
+                            write!(out, " ")?;
                         }
                         if t.kind() != BtfKind::Array {
-                            print!("(");
+                            write!(out, "(")?;
                         }
-                        self.emit_type_chain(chain, fname, lvl);
+                        self.emit_type_chain(chain, fname, lvl, out)?;
                         if t.kind() != BtfKind::Array {
-                            print!(")");
+                            write!(out, ")")?;
                         }
                     } else {
-                        self.emit_name(fname, last_was_ptr);
+                        self.emit_name(fname, last_was_ptr, out)?;
                     }
-                    print!("[{}]", t.nelems);
-                    return;
+                    write!(out, "[{}]", t.nelems)?;
+                    return Ok(());
                 }
                 BtfType::FuncProto(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     if chain.is_empty() {
-                        self.emit_name(fname, last_was_ptr);
+                        self.emit_name(fname, last_was_ptr, out)?;
                     } else {
-                        print!(" (");
-                        self.emit_type_chain(chain, fname, lvl);
-                        print!(")");
+                        write!(out, " (")?;
+                        self.emit_type_chain(chain, fname, lvl, out)?;
+                        write!(out, ")")?;
                     }
-                    print!("(");
+                    write!(out, "(")?;
                     //
                     // Clang for BPF target generates func_proto with no args as a func_proto with
                     // a single void arg (i.e., <ret-type> (*f)(void) vs just <ret_type> (*f)()).
                     // We are going to pretend there are no args for such case.
                     let arg_cnt = t.params.len();
                     if arg_cnt == 1 && t.params[0].type_id == 0 {
-                        print!(")");
-                        return;
+                        write!(out, ")")?;
+                        return Ok(());
                     }
 
                     for (i, p) in t.params.iter().enumerate() {
                         if i > 0 {
-                            print!(", ");
+                            write!(out, ", ")?;
                         }
                         // func_proto with vararg has last arg of type 'void'
                         if i == arg_cnt - 1 && t.params[arg_cnt - 1].type_id == 0 {
-                            print!("...");
+                            write!(out, "...")?;
                         } else {
-                            self.emit_type_decl(p.type_id, p.name, lvl);
+                            self.emit_type_decl(p.type_id, p.name, lvl, out)?;
                         }
                     }
-                    print!(")");
-                    return;
+                    write!(out, ")")?;
+                    return Ok(());
                 }
                 BtfType::Float(t) => {
-                    self.emit_mods(&mut chain);
-                    print!("{}", t.name);
+                    self.emit_mods(&mut chain, out)?;
+                    write!(out, "{}", t.name)?;
                 }
                 BtfType::TypeTag(t) => {
-                    self.emit_mods(&mut chain);
+                    self.emit_mods(&mut chain, out)?;
                     if t.is_attr {
-                        print!(" __attribute__(({}))", t.name);
+                        write!(out, " __attribute__(({}))", t.name)?;
                     } else {
-                        print!(
+                        write!(
+                            out,
                             " __attribute__((btf_type_tag(\"{}\")))",
                             c_str_escape(t.name)
-                        );
+                        )?;
                     }
                 }
                 BtfType::Func(_)
@@ -799,11 +918,12 @@ impl<'a> CDumper<'a> {
                 | BtfType::Datasec(_)
                 | BtfType::DeclTag(_)
                 | BtfType::Unknown(_) => {
-                    print!(
+                    write!(
+                        out,
                         "!@#! UNEXPECT TYPE DECL id: {}, type: {}",
                         id,
                         self.btf.type_by_id(id)
-                    );
+                    )?;
                 }
             }
             if let BtfType::Ptr(_) = self.btf.type_by_id(id) {
@@ -812,28 +932,36 @@ impl<'a> CDumper<'a> {
                 last_was_ptr = false;
             }
         }
-        self.emit_name(fname, last_was_ptr);
+        self.emit_name(fname, last_was_ptr, out)
     }
 
-    fn emit_name(&self, fname: &str, last_was_ptr: bool) {
+    fn emit_name<W>(&self, fname: &str, last_was_ptr: bool, out: &mut W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         if last_was_ptr {
-            print!("{fname}");
+            write!(out, "{fname}")?;
         } else {
-            print!("{}{}", sep(fname), fname);
+            write!(out, "{}{}", sep(fname), fname)?;
         }
+
+        Ok(())
     }
 
-    fn emit_mods(&self, chain: &mut Vec<u32>) {
+    fn emit_mods<W>(&self, chain: &mut Vec<u32>, out: &mut W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
         while let Some(id) = chain.pop() {
             match self.btf.type_by_id(id) {
                 BtfType::Volatile(_) => {
-                    print!("volatile ");
+                    write!(out, "volatile ")?;
                 }
                 BtfType::Const(_) => {
-                    print!("const ");
+                    write!(out, "const ")?;
                 }
                 BtfType::Restrict(_) => {
-                    print!("restrict ");
+                    write!(out, "restrict ")?;
                 }
                 _ => {
                     chain.push(id);
@@ -841,6 +969,8 @@ impl<'a> CDumper<'a> {
                 }
             }
         }
+
+        Ok(())
     }
 
     fn resolve_type_name(&mut self, kind: NamedKind, id: u32, name: &'a str) -> String {
